@@ -176,7 +176,12 @@ export function handleAuthRouteError(error, routeLabel) {
     );
   }
 
-  console.error(`[Auth:${routeLabel}] Unexpected error:`, err?.name || "Error");
+  console.error(
+    `[Auth:${routeLabel}] Unexpected error:`,
+    err?.name || "Error",
+    err?.code ? `(code: ${err.code})` : "",
+    err?.message ? `- ${err.message}` : ""
+  );
   return NextResponse.json(
     { error: "Something went wrong. Please try again later." },
     { status: 500 }

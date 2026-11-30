@@ -27,6 +27,7 @@ export async function connectDB() {
 
   if (mongoose.connection.readyState !== 1) {
     cached.conn = null;
+    cached.promise = null;
   }
 
   const mongoUri = process.env.MONGODB_URI;
@@ -51,6 +52,11 @@ export async function connectDB() {
   } catch (error) {
     cached.promise = null;
     cached.conn = null;
+    console.error(
+      "[DB] MongoDB connection failed:",
+      error?.name || "Error",
+      error?.code ? `(code: ${error.code})` : ""
+    );
     throw error;
   }
 
