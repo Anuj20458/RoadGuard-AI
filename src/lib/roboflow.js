@@ -454,70 +454,172 @@ function normalizeRoboflowResponse(payload, modelName, confidenceThreshold) {
  *   rawResult: unknown,
  * }>}
  */
-export async function detectPotholesFromImageUrl(imageUrl) {
-  const { apiKey, modelId, modelVersion, modelName, confidenceThreshold } =
-    getRoboflowConfig();
-
-  const validatedImageUrl = validateCloudinaryComplaintImageUrl(imageUrl);
-
+async function requestRoboflowInference(imageUrl, config, timeoutMs = ROBOFLOW_REQUEST_TIMEOUT_MS) {
+  // Roboflow request thresholds use 0-100; response confidences use 0-1.
   const queryParams = new URLSearchParams({
-    confidence: String(confidenceThreshold),
-    image: validatedImageUrl,
+    confidence: String(Math.round(config.confidenceThreshold * 100)),
+    image: imageUrl,
   });
-
-  const endpointUrl = `${ROBOFLOW_INFERENCE_BASE_URL}/${encodeURIComponent(
-    modelId
-  )}/${encodeURIComponent(modelVersion)}?${queryParams.toString()}`;
+  const endpointUrl = ROBOFLOW_INFERENCE_BASE_URL + "/" +
+    encodeURIComponent(config.modelId) + "/" +
+    encodeURIComponent(config.modelVersion) + "?" + queryParams.toString();
 
   let response;
   try {
     response = await fetch(endpointUrl, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: "Bearer " + config.apiKey,
         Accept: "application/json",
       },
       cache: "no-store",
-      signal: AbortSignal.timeout(ROBOFLOW_REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
-      throw createRoboflowError(
-        "AI pothole detection request timed out.",
-        "ROBOFLOW_TIMEOUT",
-        504,
-        "RoboflowTimeoutError"
-      );
+      throw createRoboflowError("AI pothole detection request timed out.", "ROBOFLOW_TIMEOUT", 504, "RoboflowTimeoutError");
     }
-
-    throw createRoboflowError(
-      "Unable to reach AI pothole detection service.",
-      "ROBOFLOW_UPSTREAM_ERROR",
-      502,
-      "RoboflowNetworkError"
-    );
+    throw createRoboflowError("Unable to reach AI pothole detection service.", "ROBOFLOW_UPSTREAM_ERROR", 502, "RoboflowNetworkError");
   }
 
   if (!response.ok) {
-    throw createRoboflowError(
-      "AI pothole detection service returned an error.",
-      "ROBOFLOW_UPSTREAM_ERROR",
-      502,
-      "RoboflowUpstreamError"
-    );
+    throw createRoboflowError("AI inference service returned an error.", "ROBOFLOW_UPSTREAM_ERROR", 502, "RoboflowUpstreamError");
   }
 
   let parsedBody;
   try {
     parsedBody = await response.json();
   } catch {
-    throw createRoboflowError(
-      "AI pothole detection service returned malformed JSON.",
-      "ROBOFLOW_INVALID_RESPONSE",
-      502,
-      "RoboflowResponseError"
-    );
+    throw createRoboflowError("AI inference service returned malformed JSON.", "ROBOFLOW_INVALID_RESPONSE", 502, "RoboflowResponseError");
   }
 
-  return normalizeRoboflowResponse(parsedBody, modelName, confidenceThreshold);
+  return normalizeRoboflowResponse(parsedBody, config.modelName, config.confidenceThreshold);
+}
+
+function createCloudinaryCropUrl(validatedImageUrl, crop) {
+  const url = new URL(validatedImageUrl);
+  const transformation = "c_crop,x_" + crop.left + ",y_" + crop.top +
+    ",w_" + crop.width + ",h_" + crop.height;
+  const uploadMarker = "/image/upload/";
+  if (!url.pathname.includes(uploadMarker)) {
+    throw createRoboflowError("Unable to prepare image crop for AI detection.", "ROBOFLOW_CROP_ERROR", 502, "RoboflowCropError");
+  }
+  url.pathname = url.pathname.replace(uploadMarker, uploadMarker + transformation + "/");
+  return url.toString();
+}
+
+function createOverlappingTiles(imageWidth, imageHeight) {
+  const tileWidth = Math.max(1, Math.ceil(imageWidth * 0.6));
+  const tileHeight = Math.max(1, Math.ceil(imageHeight * 0.6));
+  const leftPositions = [0, Math.max(0, imageWidth - tileWidth)];
+  const topPositions = [0, Math.max(0, imageHeight - tileHeight)];
+  return topPositions.flatMap((top) =>
+    leftPositions.map((left) => ({
+      left,
+      top,
+      width: Math.min(tileWidth, imageWidth - left),
+      height: Math.min(tileHeight, imageHeight - top),
+    }))
+  );
+}
+
+function deduplicateOverlappingBoxes(boxes, iouThreshold = 0.5) {
+  const sorted = [...boxes].sort((a, b) => b.confidence - a.confidence);
+  const kept = [];
+
+  for (const candidate of sorted) {
+    const candidateLeft = candidate.x - candidate.width / 2;
+    const candidateTop = candidate.y - candidate.height / 2;
+    const candidateRight = candidateLeft + candidate.width;
+    const candidateBottom = candidateTop + candidate.height;
+    let overlapsExisting = false;
+
+    for (const existing of kept) {
+      if (candidate.class !== existing.class) continue;
+      const existingLeft = existing.x - existing.width / 2;
+      const existingTop = existing.y - existing.height / 2;
+      const existingRight = existingLeft + existing.width;
+      const existingBottom = existingTop + existing.height;
+      const intersectionWidth = Math.max(0, Math.min(candidateRight, existingRight) - Math.max(candidateLeft, existingLeft));
+      const intersectionHeight = Math.max(0, Math.min(candidateBottom, existingBottom) - Math.max(candidateTop, existingTop));
+      const intersection = intersectionWidth * intersectionHeight;
+      const union = candidate.width * candidate.height + existing.width * existing.height - intersection;
+      const iou = union > 0 ? intersection / union : 0;
+
+      if (iou > iouThreshold) {
+        overlapsExisting = true;
+        break;
+      }
+    }
+
+    if (!overlapsExisting) kept.push(candidate);
+  }
+
+  return kept;
+}
+
+export async function detectPotholesFromImageUrl(imageUrl) {
+  const config = getRoboflowConfig();
+  const validatedImageUrl = validateCloudinaryComplaintImageUrl(imageUrl);
+  const originalResult = await requestRoboflowInference(validatedImageUrl, config);
+
+  // Preserve the fast, single-request path when the full image detects a pothole.
+  if (originalResult.detected) {
+    return originalResult;
+  }
+
+  const imageWidth = originalResult.rawResult?.image?.width;
+  const imageHeight = originalResult.rawResult?.image?.height;
+  if (!Number.isFinite(imageWidth) || !Number.isFinite(imageHeight) || imageWidth < 2 || imageHeight < 2) {
+    return originalResult;
+  }
+
+  const tiles = createOverlappingTiles(imageWidth, imageHeight);
+  const tileResults = await Promise.allSettled(
+    tiles.map(async (tile) => {
+      const cropUrl = createCloudinaryCropUrl(validatedImageUrl, tile);
+      const result = await requestRoboflowInference(cropUrl, config, 12_000);
+      return { tile, result };
+    })
+  );
+
+  const mergedBoxes = [];
+  const successfulTileResults = [];
+  for (const outcome of tileResults) {
+    if (outcome.status !== "fulfilled") continue;
+    const { tile, result } = outcome.value;
+    successfulTileResults.push(result);
+    for (const box of result.boundingBoxes) {
+      mergedBoxes.push({ ...box, x: box.x + tile.left, y: box.y + tile.top });
+    }
+  }
+
+  const inBoundsBoxes = mergedBoxes.filter((box) => {
+    const left = box.x - box.width / 2;
+    const top = box.y - box.height / 2;
+    return box.width > 0 && box.height > 0 && left < imageWidth && top < imageHeight &&
+      left + box.width > 0 && top + box.height > 0;
+  });
+  const validBoxes = deduplicateOverlappingBoxes(inBoundsBoxes);
+  const confidence = validBoxes.reduce((highest, box) => Math.max(highest, box.confidence), 0);
+  return {
+    detected: validBoxes.length > 0,
+    confidence,
+    boundingBoxes: validBoxes,
+    modelName: config.modelName,
+    rawResult: {
+      image: { width: imageWidth, height: imageHeight },
+      predictions: [
+        ...(Array.isArray(originalResult.rawResult?.predictions) ? originalResult.rawResult.predictions : []),
+        ...successfulTileResults.flatMap((result) =>
+          Array.isArray(result.rawResult?.predictions) ? result.rawResult.predictions : []
+        ),
+      ],
+      tiledInference: {
+        attempted: true,
+        tileCount: tiles.length,
+        successfulTileCount: successfulTileResults.length,
+      },
+    },
+  };
 }
