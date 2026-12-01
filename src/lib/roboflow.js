@@ -523,6 +523,41 @@ function createOverlappingTiles(imageWidth, imageHeight) {
   );
 }
 
+function deduplicateOverlappingBoxes(boxes, iouThreshold = 0.5) {
+  const sorted = [...boxes].sort((a, b) => b.confidence - a.confidence);
+  const kept = [];
+
+  for (const candidate of sorted) {
+    const candidateLeft = candidate.x - candidate.width / 2;
+    const candidateTop = candidate.y - candidate.height / 2;
+    const candidateRight = candidateLeft + candidate.width;
+    const candidateBottom = candidateTop + candidate.height;
+    let overlapsExisting = false;
+
+    for (const existing of kept) {
+      if (candidate.class !== existing.class) continue;
+      const existingLeft = existing.x - existing.width / 2;
+      const existingTop = existing.y - existing.height / 2;
+      const existingRight = existingLeft + existing.width;
+      const existingBottom = existingTop + existing.height;
+      const intersectionWidth = Math.max(0, Math.min(candidateRight, existingRight) - Math.max(candidateLeft, existingLeft));
+      const intersectionHeight = Math.max(0, Math.min(candidateBottom, existingBottom) - Math.max(candidateTop, existingTop));
+      const intersection = intersectionWidth * intersectionHeight;
+      const union = candidate.width * candidate.height + existing.width * existing.height - intersection;
+      const iou = union > 0 ? intersection / union : 0;
+
+      if (iou > iouThreshold) {
+        overlapsExisting = true;
+        break;
+      }
+    }
+
+    if (!overlapsExisting) kept.push(candidate);
+  }
+
+  return kept;
+}
+
 export async function detectPotholesFromImageUrl(imageUrl) {
   const config = getRoboflowConfig();
   const validatedImageUrl = validateCloudinaryComplaintImageUrl(imageUrl);
@@ -559,13 +594,13 @@ export async function detectPotholesFromImageUrl(imageUrl) {
     }
   }
 
-  const validBoxes = mergedBoxes.filter((box) => {
+  const inBoundsBoxes = mergedBoxes.filter((box) => {
     const left = box.x - box.width / 2;
     const top = box.y - box.height / 2;
     return box.width > 0 && box.height > 0 && left < imageWidth && top < imageHeight &&
       left + box.width > 0 && top + box.height > 0;
   });
-
+  const validBoxes = deduplicateOverlappingBoxes(inBoundsBoxes);
   const confidence = validBoxes.reduce((highest, box) => Math.max(highest, box.confidence), 0);
   return {
     detected: validBoxes.length > 0,
